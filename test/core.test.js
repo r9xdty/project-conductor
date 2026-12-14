@@ -122,3 +122,76 @@ test('candidates ranks by keywords and skips core', () => {
   assert.match(out.split('\n')[1], /fastapi-pro|api-tester/);
   assert.doesNotMatch(out, /brainstorming/);
 });
+
+test('review, phase and status see skills installed since the last run without a manual index', async () => {
+  const { home, run } = setup();
+  run('ingest', '--apply');
+  run('set-phase', 'backend', '--goal', 'API', '--skills', 'fastapi-pro', '--scanned');
+  await new Promise((r) => setTimeout(r, 20));
+  mkSkill(path.join(home, '.agents/skills/new-api'), 'new-api', 'backend api helper');
+  const out = run('review', 'backend');
+  assert.match(out, /NEW since last full scan[\s\S]*new-api/);
+  assert.match(out, /still in global folders[\s\S]*new-api/);
+  assert.match(run('status'), /warning: 1 non-core item/);
+  run('set-phase', 'backend', '--skills', 'fastapi-pro,new-api');
+  assert.match(run('phase', 'backend'), /phase "backend" active/);
+});
+
+test('a phase with no known skills fails and changes nothing', () => {
+  const { proj, run } = setup();
+  run('ingest', '--apply');
+  run('set-phase', 'backend', '--skills', 'fastapi-pro', '--activate');
+  run('set-phase', 'typo', '--skills', 'fastapi-proo');
+  assert.throws(() => run('phase', 'typo'), /no skills or agents in the index[\s\S]*fastapi-proo/);
+  assert.ok(fs.existsSync(path.join(proj, '.agents/skills/fastapi-pro/SKILL.md')), 'previous phase still linked');
+  assert.match(run('status'), /active phase: backend/);
+});
+
+test('local instructions mode keeps tracked files clean and git-excludes the rest', () => {
+  const { proj, run } = setup();
+  fs.rmSync(path.join(proj, '.git'), { recursive: true });
+  const git = (...a) => execFileSync('git', a, { cwd: proj, stdio: 'ignore' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(proj, 'AGENTS.md'), '# Team rules\n');
+  git('add', 'AGENTS.md');
+  run('ingest', '--apply');
+  run('set-phase', 'backend', '--skills', 'fastapi-pro', '--activate');
+  assert.match(fs.readFileSync(path.join(proj, 'AGENTS.md'), 'utf8'), /project-conductor:start/, 'shared mode writes the block');
+  const out = run('instructions', 'local');
+  assert.match(out, /AGENTS\.md is tracked/);
+  assert.equal(fs.readFileSync(path.join(proj, 'AGENTS.md'), 'utf8').trim(), '# Team rules');
+  assert.match(fs.readFileSync(path.join(proj, 'CLAUDE.md'), 'utf8'), /Active phase: \*\*backend\*\*/);
+  const ex = fs.readFileSync(path.join(proj, '.git/info/exclude'), 'utf8');
+  assert.match(ex, /^\/CLAUDE\.md$/m);
+  assert.match(ex, /^\/\.conductor$/m);
+  run('phase', 'backend');
+  assert.equal(fs.readFileSync(path.join(proj, 'AGENTS.md'), 'utf8').trim(), '# Team rules', 'stays clean after a switch');
+  run('instructions', 'shared');
+  assert.match(fs.readFileSync(path.join(proj, 'AGENTS.md'), 'utf8'), /project-conductor:start/);
+});
+
+test('doctor warns about agents that read two linked dirs', () => {
+  const { home, run } = setup();
+  fs.mkdirSync(path.join(home, '.copilot'), { recursive: true });
+  run('ingest', '--apply');
+  const out = run('doctor');
+  assert.match(out, /GitHub Copilot reads .*\.agents\/skills.*\.claude\/skills/);
+  assert.match(out, /vault .*items/);
+});
+
+test('measure compares everything installed with what is visible now', () => {
+  const { run } = setup();
+  run('ingest', '--apply');
+  run('set-phase', 'backend', '--skills', 'fastapi-pro', '--activate');
+  const out = run('measure');
+  const [all, now] = [...out.matchAll(/(\d+) items, ([\d,]+) chars/g)].map((m) => Number(m[2].replace(/,/g, '')));
+  assert.ok(now < all, out);
+  assert.match(out, /saved: \d+\.\d%/);
+  assert.match(run('measure', '--markdown'), /\| Everything installed \|/);
+});
+
+test('package.json and the Claude plugin manifest carry the same version', () => {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  const plug = JSON.parse(fs.readFileSync('.claude-plugin/plugin.json', 'utf8'));
+  assert.equal(pkg.version, plug.version);
+});

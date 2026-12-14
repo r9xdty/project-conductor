@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { AGENTS } from './agents.js';
 
 // ------------------------------------------------------------------ env
@@ -283,6 +284,20 @@ export function planIngest(E) {
   return { plan, keep };
 }
 
+// Non-core skills/agents still in global folders (so every session loads them).
+// Empty until the vault exists: before the first ingest, `status` says to run it instead.
+export function pendingGlobal(E) {
+  if (!exists(path.join(E.vault, 'config.json'))) return [];
+  return planIngest(E).plan.filter((p) => !p.duplicate);
+}
+
+export function pendingGlobalWarning(E) {
+  const p = pendingGlobal(E);
+  if (!p.length) return null;
+  const names = p.slice(0, 8).map((x) => x.name).join(', ');
+  return `${p.length} non-core item(s) are still in global folders and load in every session: ${names}${p.length > 8 ? ', …' : ''}. Run "ingest" to review, then "ingest --apply" to move them to the vault.`;
+}
+
 function moveEntry(from, to) {
   fs.mkdirSync(path.dirname(to), { recursive: true });
   try {
@@ -367,7 +382,7 @@ export function restore(E, names = []) {
 const stateFile = (E) => path.join(E.project, '.conductor', 'state.json');
 
 export function loadState(E) {
-  return readJson(stateFile(E), { version: 1, phases: {}, current: null, managed: [], claude_plugins: [], scanned_at: 0 });
+  return readJson(stateFile(E), { version: 1, phases: {}, current: null, managed: [], claude_plugins: [], scanned_at: 0, instructions: 'shared' });
 }
 
 export function saveState(E, st) { writeJson(stateFile(E), st); }
@@ -422,7 +437,7 @@ export function resolveNames(names, kind, items) {
   return { found, missing, ambiguous };
 }
 
-function gitExclude(E, rels) {
+function gitExclude(E, rels, extra = []) {
   const gitDir = path.join(E.project, '.git');
   if (!exists(gitDir) || !fs.statSync(gitDir).isDirectory()) return;
   const f = path.join(gitDir, 'info', 'exclude');
@@ -431,7 +446,7 @@ function gitExclude(E, rels) {
   const start = '# project-conductor:start';
   const end = '# project-conductor:end';
   txt = txt.replace(new RegExp(`${start}[\\s\\S]*?${end}\\n?`), '');
-  const lines = [...new Set(['.claude/settings.local.json', ...rels.map((r) => '/' + r.split(path.sep).join('/'))])];
+  const lines = [...new Set(['.claude/settings.local.json', ...[...rels, ...extra].map((r) => '/' + r.split(path.sep).join('/'))])];
   txt = `${txt.replace(/\n*$/, '\n')}${start}\n${lines.join('\n')}\n${end}\n`;
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, txt);
@@ -445,14 +460,22 @@ export function activatePhase(E, name) {
   const cfg = config(E);
   const report = { linked: [], plugins: [], missing: [], ambiguous: [], skippedExisting: [], warnings: [] };
 
+  // Resolve first, so a phase whose names are all unknown changes nothing.
+  const sk = resolveNames(ph.skills, 'skill', items);
+  const ag = resolveNames(ph.agents, 'agent', items);
+  if (name && !sk.found.length && !ag.found.length && !(ph.plugins || []).length) {
+    const listed = [...ph.skills, ...ph.agents];
+    throw new Error(listed.length
+      ? `phase "${name}" has no skills or agents in the index (missing: ${listed.join(', ')}). Nothing changed. Check the names with "dump" or "candidates", then fix them with set-phase.`
+      : `phase "${name}" has no skills, agents or plugins. Nothing changed. Add some with set-phase.`);
+  }
+
   // 1. remove what conductor created before
   for (const rel of st.managed) {
     try { removeManaged(path.join(E.project, rel)); } catch (e) { report.warnings.push(e.message); }
   }
   const managed = [];
 
-  const sk = resolveNames(ph.skills, 'skill', items);
-  const ag = resolveNames(ph.agents, 'agent', items);
   report.missing.push(...sk.missing, ...ag.missing);
   report.ambiguous.push(...sk.ambiguous, ...ag.ambiguous);
   if (sk.found.length > cfg.max_skills_per_phase) report.warnings.push(`${sk.found.length} skills > max_skills_per_phase (${cfg.max_skills_per_phase})`);
@@ -504,10 +527,25 @@ export function activatePhase(E, name) {
   st.claude_plugins = report.plugins;
   st.current = name || null;
   saveState(E, st);
-  gitExclude(E, managed);
-  writeInstructionBlocks(E, st);
-  writeRoadmap(E, st);
+  report.warnings.push(...syncProjectFiles(E, st));
   return report;
+}
+
+// Instruction blocks, git exclude and roadmap, from the saved state. Returns warnings.
+export function syncProjectFiles(E, st, { removeBlocks = false } = {}) {
+  const ib = writeInstructionBlocks(E, st, removeBlocks);
+  const local = st.instructions === 'local';
+  gitExclude(E, st.managed, local ? [...ib.written, '.conductor'] : []);
+  writeRoadmap(E, st);
+  return ib.warnings;
+}
+
+export function setInstructionMode(E, mode) {
+  if (!['shared', 'local'].includes(mode)) throw new Error('usage: instructions <shared|local>');
+  const st = loadState(E);
+  st.instructions = mode;
+  saveState(E, st);
+  return syncProjectFiles(E, st);
 }
 
 // ------------------------------------------------------------------ instruction blocks
@@ -553,9 +591,36 @@ export function instructionFiles(E) {
   return [...new Set(detectedAgents(E).map((a) => a.instructions))];
 }
 
+// True when git tracks the file. If git is not installed, an existing file counts as tracked (the safe side).
+export function isTracked(E, rel) {
+  if (!exists(path.join(E.project, '.git'))) return false;
+  try {
+    execFileSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: E.project, stdio: 'ignore' });
+    return true;
+  } catch (e) {
+    if (e.code === 'ENOENT') return exists(path.join(E.project, rel));
+    return false;
+  }
+}
+
+// Shared mode (default): the block goes into every detected agent's instruction file.
+// Local mode: the block goes only into files git does not track, and those files are git-excluded,
+// so nothing conductor writes can end up in a commit. Tracked files get no block (an old one is removed).
 export function writeInstructionBlocks(E, st, remove = false) {
   const block = remove ? null : instructionText(st);
-  for (const f of instructionFiles(E)) upsertBlock(path.join(E.project, f), block);
+  const local = st.instructions === 'local';
+  const written = []; const warnings = [];
+  for (const f of instructionFiles(E)) {
+    const abs = path.join(E.project, f);
+    if (local && isTracked(E, f)) {
+      upsertBlock(abs, null);
+      if (!remove) warnings.push(`${f} is tracked by git, so in local mode it gets no phase block. Agents that read only this file will not see the active phase; the linked skills still load.`);
+      continue;
+    }
+    upsertBlock(abs, block);
+    if (block !== null) written.push(f);
+  }
+  return { written, warnings };
 }
 
 // ------------------------------------------------------------------ roadmap
@@ -593,6 +658,96 @@ export function review(E, name, top = 20) {
     .map((it) => ({ it, s: scoreItem(it, `${name} ${ph.goal}`) }))
     .sort((a, b) => b.s - a.s).slice(0, top).map((x) => x.it);
   return { phase: name, goal: ph.goal, active: active.map((n) => get(n) || { name: n, missing: true }), pool: ph.pool.filter((n) => !active.includes(n)).map((n) => get(n) || { name: n, missing: true }), fresh, plugins: ph.plugins };
+}
+
+// ------------------------------------------------------------------ measure
+// Agents put each visible skill's (and Claude subagent's) name and description into context.
+// This counts those characters for everything installed vs what is visible in this project now.
+function metaSize(it) {
+  const file = it.kind === 'skill' ? path.join(it.path, 'SKILL.md') : it.path;
+  const fm = parseFrontmatter(file);
+  return String(fm.name || it.name).length + String(fm.description || '').length;
+}
+
+export function measure(E) {
+  const items = getIndex(E);
+  const st = loadState(E);
+  const cfg = config(E);
+  const ph = st.current ? st.phases[st.current] : null;
+  const active = new Set();
+  if (ph) {
+    for (const [names, kind] of [[ph.skills, 'skill'], [ph.agents, 'agent']]) {
+      for (const it of resolveNames(names, kind, items).found) active.add(it);
+    }
+  }
+  const enabledPlugins = new Set([...(st.claude_plugins || [])]);
+  const globalOff = (readJson(path.join(E.claudeDir, 'settings.json'), {}) || {}).enabledPlugins || {};
+  const pluginOn = (key) => enabledPlugins.has(key) || matchesAny(key, cfg.core_plugins) || matchesAny(key.split('@')[0], cfg.core_plugins)
+    || globalOff[key] !== false;
+  const visible = items.filter((it) => active.has(it) || it.source === 'global' || (it.source === 'plugin' && pluginOn(it.plugin)));
+  const sum = (list) => list.reduce((a, it) => a + metaSize(it), 0);
+  const all = { items: items.length, chars: sum(items) };
+  const now = { items: visible.length, chars: sum(visible) };
+  return { all, now, saved: all.chars ? 1 - now.chars / all.chars : 0, phase: st.current };
+}
+
+// ------------------------------------------------------------------ doctor
+export function doctor(E) {
+  const out = []; // { level: 'ok'|'warn'|'info', text }
+  const add = (level, text) => out.push({ level, text });
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  add(maj > 18 || (maj === 18 && min >= 17) ? 'ok' : 'warn', `Node.js ${process.versions.node} (needs 18.17 or newer)`);
+
+  // Can this machine create the links conductor uses?
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'conductor-doctor-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'target'));
+    fs.writeFileSync(path.join(tmp, 'target.md'), 'x');
+    linkDir(path.join(tmp, 'target'), path.join(tmp, 'dirlink'));
+    const how = linkFile(path.join(tmp, 'target.md'), path.join(tmp, 'filelink.md'));
+    add(how === 'symlink' ? 'ok' : 'info', `links: folders ${process.platform === 'win32' ? 'junction' : 'symlink'}, files ${how}${how === 'copy' ? ' (subagent files are copied, so edits in the vault do not reach the project until the next phase switch)' : ''}`);
+  } catch (e) {
+    add('warn', `cannot create links here: ${e.message}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const vaultReady = exists(path.join(E.vault, 'config.json'));
+  const items = getIndex(E);
+  const vaulted = items.filter((i) => i.source === 'vault').length;
+  add(vaultReady ? 'ok' : 'warn', vaultReady ? `vault ${E.vault}: ${vaulted} items` : `no vault yet at ${E.vault}. Run "ingest" (dry run) first.`);
+  const pend = pendingGlobalWarning(E);
+  if (pend) add('warn', pend);
+
+  const agents = detectedAgents(E);
+  for (const a of agents) {
+    const counts = a.global.map((g) => {
+      let n = 0;
+      try { n = fs.readdirSync(path.join(E.home, g)).filter((d) => exists(path.join(E.home, g, d, 'SKILL.md'))).length; } catch { /* missing */ }
+      return `~/${g} (${n})`;
+    });
+    add('info', `${a.name}: global ${counts.join(', ') || '-'} | project ${a.project} | instructions ${a.instructions}`);
+  }
+
+  // Skills linked into several project dirs show up twice in agents that read more than one of them.
+  const linkDirs = [...new Set(agents.map((a) => a.project))];
+  for (const a of agents.filter((x) => x.alsoReads)) {
+    const reads = [...new Set([a.project, ...a.alsoReads])].filter((d) => linkDirs.includes(d));
+    if (reads.length > 1) add('warn', `${a.name} reads ${reads.join(' and ')}, and conductor links each active skill into both, so ${a.name} may list it twice.`);
+  }
+  if (agents.some((a) => a.id === 'cursor')) {
+    add('info', 'Cursor: the Cursor CLI was reported to miss symlinked skills whose target is outside .cursor/ or .claude/. If a phase skill is missing there, check the skill list in cursor-agent.');
+  }
+
+  const st = loadState(E);
+  if (exists(path.join(E.project, '.conductor', 'state.json'))) {
+    add('info', `project ${E.project}: phase ${st.current || '-'}, instructions ${st.instructions || 'shared'}`);
+    const broken = st.managed.filter((rel) => isLink(path.join(E.project, rel)) && !fs.existsSync(path.join(E.project, rel)));
+    if (broken.length) add('warn', `broken links (target gone): ${broken.join(', ')}. Run "phase ${st.current || '<name>'}" to relink.`);
+  } else {
+    add('info', `project ${E.project}: not set up (no .conductor/state.json)`);
+  }
+  return out;
 }
 
 export { itemLine };

@@ -1,0 +1,44 @@
+name: Agent compatibility report
+description: Tell us whether phase skills load correctly in an agent (Codex, Gemini CLI, Cursor, Copilot, OpenCode…)
+labels: [agent-compat]
+body:
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and version
+      placeholder: Codex CLI 0.80, Cursor 2.3 (IDE), cursor-agent 2026.06
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: macOS 15 / Windows 11 / Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: After `phase <name>` and a new session, did the agent list the phase's skills?
+      options:
+        - Yes, each skill once
+        - Yes, but some skills appear twice
+        - Only some of them
+        - No
+    validations:
+      required: true
+  - type: dropdown
+    id: hidden
+    attributes:
+      label: Were vaulted (inactive) skills hidden from the agent?
+      options:
+        - Yes
+        - No, some vaulted skills still appear
+        - Did not check
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Details
+      description: How you checked (for example the agent's skill list command) and the output of `project-conductor doctor`.

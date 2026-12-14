@@ -1,0 +1,26 @@
+name: Bug report
+description: Something in project-conductor did not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command you ran, what you expected, and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `project-conductor doctor`
+      description: Remove any paths or names you do not want to share.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: project-conductor version and OS
+      placeholder: 0.3.0, Windows 11
+    validations:
+      required: true
