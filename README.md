@@ -1,5 +1,7 @@
 # project-conductor
 
+[![test](https://github.com/r9xdty/project-conductor/actions/workflows/test.yml/badge.svg)](https://github.com/r9xdty/project-conductor/actions/workflows/test.yml)
+
 **Install as many Agent Skills as you like, but load only the ones the current project phase needs.**
 
 Each skill you install adds its name and description to your agent's context in every session. With hundreds of skills, that costs context and makes the agent trigger the wrong skill. project-conductor keeps the library in a vault the agent never scans. Your planning and reasoning skills stay always on. Everything else is linked into a project only for the phase you are working on.
@@ -14,6 +16,21 @@ your-project/
   AGENTS.md / CLAUDE.md ...  ← small managed block: reasoning protocol + active phase
   .conductor/roadmap.md      ← every phase with its active set and candidate pool
 ```
+
+## Results
+
+`project-conductor measure` counts the skill and subagent descriptions your agent loads at session start: everything installed versus what is visible in the project now.
+
+<!-- Replace with the output of `project-conductor measure --markdown` from your own library. -->
+| | Items | Characters | ~Tokens |
+|---|---:|---:|---:|
+| Everything installed | 60 | 10,320 | 2,580 |
+| Visible now (phase `backend`) | 4 | 351 | 88 |
+| **Saved** | | | **96.6%** |
+
+_Synthetic example from [`scripts/demo.sh`](scripts/demo.sh) (60 skills). With hundreds of real skills the "everything installed" row grows, while the "visible now" row stays the size of one phase._
+
+Try it without touching your own skills: `npm run demo` (or `bash scripts/demo.sh`). It builds a temporary HOME, runs a full session and deletes it.
 
 ## How it works
 
@@ -78,7 +95,22 @@ To switch phases later, say *"Switch to the frontend phase"* (in Claude Code: `/
 | `phase [name]` | Activate a phase (no name: list phases) |
 | `review <name>` | Saved set, pool, and skills added since the last scan |
 | `off` | Remove everything conductor added to this project |
-| `status` | Library and project summary |
+| `instructions [shared\|local]` | Where the phase block goes (see below) |
+| `status` | Library and project summary, with a warning if new skills are still global |
+| `doctor` | Check Node, links, vault, agent folders, duplicate skill folders, broken links |
+| `measure [--markdown]` | Description context: everything installed vs visible now |
+
+Commands that read the library (`status`, `review`, `phase`, `set-phase`, `dump`, `candidates`, `doctor`, `measure`) rebuild the index first, so newly installed skills are always seen. A skill you install after `ingest` lands in your agent's global folder and loads in every session until you run `ingest --apply` again; `status`, `review` and `phase` warn about this.
+
+### Keeping the repository clean
+
+By default the phase block is written into each detected agent's instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`…). If those files are committed, run:
+
+```bash
+npx -y github:r9xdty/project-conductor instructions local
+```
+
+In local mode the block goes only into instruction files git does not track, and those files and `.conductor/` are added to `.git/info/exclude`. Tracked files are left without a block. `instructions shared` switches back.
 
 Environment overrides: `CONDUCTOR_HOME`, `CONDUCTOR_VAULT`, `CONDUCTOR_PROJECT`, `CLAUDE_CONFIG_DIR`.
 
@@ -115,13 +147,17 @@ Agents are detected by their home folder (`~/.codex`, `~/.gemini`, …). Only de
 - Agents read skills at session start. Start a new session after switching phases (Claude Code: `/reload-plugins`).
 - Turning plugins on and off per phase is supported only for Claude Code. Gemini extensions and Codex plugins are not managed yet.
 - Agents' built-in per-skill disable settings are not used, because they are global rather than per project. The vault approach works the same way everywhere.
-- The managed block in `AGENTS.md`/`CLAUDE.md` changes when you switch phases. Run `off` before committing if you don't want it in the repo.
+- The managed block in `AGENTS.md`/`CLAUDE.md` changes when you switch phases. Use `instructions local` if you don't want it in the repo.
+- Each active skill is linked into `.agents/skills` (Codex, Gemini, Cursor, Copilot and most others) and, when Claude Code is installed, also into `.claude/skills`. GitHub Copilot and Cursor read both folders, so they may list a skill twice. `doctor` tells you when this applies.
 
 ## Development
 
 ```bash
 npm test        # node:test, uses temporary HOME and project folders
+npm run demo    # full session in a temporary HOME
 ```
+
+CI runs the tests on Linux, macOS and Windows with Node 18 and 22. Changes are listed in [CHANGELOG.md](CHANGELOG.md). Tried it with an agent marked "Per docs"? Please open an **Agent compatibility report** issue.
 
 Design notes: [`docs/specs`](docs/specs).
 

@@ -3,7 +3,8 @@ import path from 'node:path';
 import {
   env, config, buildIndex, getIndex, candidates, planIngest, applyIngest, planClaudePluginDisable, restore,
   loadState, saveState, setPhase, activatePhase, review, writeInstructionBlocks, writeRoadmap, detectedAgents,
-  isCoreItem, cleanText, itemLine, DEFAULT_CONFIG, writeJson,
+  isCoreItem, cleanText, itemLine, DEFAULT_CONFIG, writeJson, pendingGlobalWarning, syncProjectFiles,
+  setInstructionMode, measure, doctor,
 } from '../src/core.js';
 import fs from 'node:fs';
 
@@ -28,7 +29,16 @@ Project
   phase [name]                   activate a phase (no name: list phases)
   review <name> [--top N]        saved set + candidate pool + items new since the last full scan
   off                            deactivate everything conductor added to this project
+  instructions [shared|local]    where the phase block goes: shared = AGENTS.md/CLAUDE.md…,
+                                 local = only files git does not track (nothing reaches a commit)
   status
+
+Checks
+  doctor                         check Node, links, vault, agents, duplicate skill dirs, broken links
+  measure [--markdown]           context used by skill/agent descriptions: everything installed vs now
+
+status, review, phase, set-phase, dump, candidates, doctor and measure rebuild the index first,
+so skills installed since the last run are always seen.
 `;
 
 function parse(argv) {
@@ -50,6 +60,8 @@ function main() {
   const { pos, opt } = parse(process.argv.slice(2));
   const cmd = pos.shift();
   const E = env({ project: typeof opt.project === 'string' ? opt.project : undefined });
+  if (['status', 'review', 'phase', 'set-phase', 'dump', 'candidates', 'doctor', 'measure'].includes(cmd)) buildIndex(E);
+  const warnPending = () => { const w = pendingGlobalWarning(E); if (w) console.log(`warning: ${w}`); };
 
   switch (cmd) {
     case 'agents': {
@@ -112,7 +124,7 @@ function main() {
         scanned: !!opt.scanned,
       });
       console.log(`saved phase "${name}"`);
-      if (opt.activate) printActivation(activatePhase(E, name), name);
+      if (opt.activate) printActivation(activatePhase(E, name), name, E);
       break;
     }
     case 'phase': {
@@ -122,7 +134,7 @@ function main() {
         console.log(names.join(' → ') || 'no phases yet — run the project-conductor skill (init)');
         break;
       }
-      printActivation(activatePhase(E, pos[0]), pos[0]);
+      printActivation(activatePhase(E, pos[0]), pos[0], E);
       break;
     }
     case 'review': {
@@ -137,12 +149,13 @@ function main() {
       r.fresh.forEach((x) => console.log('  ' + itemLine(x)));
       console.log('<<<END>>>');
       if (r.plugins.length) console.log(`plugins: ${r.plugins.join(', ')}`);
+      warnPending();
       break;
     }
     case 'off': {
       activatePhase(E, null);
       const st = loadState(E);
-      writeInstructionBlocks(E, st, true);
+      syncProjectFiles(E, st, { removeBlocks: true });
       console.log('all conductor links, plugin toggles and instruction blocks removed from this project (phases kept in .conductor/state.json).');
       break;
     }
@@ -155,7 +168,40 @@ function main() {
       console.log(`agents: ${detectedAgents(E).map((a) => a.id).join(', ')}`);
       console.log(`index: ${Object.entries(by).map(([k, v]) => `${k}=${v}`).join(', ') || 'empty'} (vault: ${E.vault})`);
       console.log(`project: ${E.project}`);
-      console.log(`active phase: ${st.current || '-'} | phases: ${Object.keys(st.phases).join(', ') || '-'}`);
+      console.log(`active phase: ${st.current || '-'} | phases: ${Object.keys(st.phases).join(', ') || '-'} | instructions: ${st.instructions || 'shared'}`);
+      if (!fs.existsSync(path.join(E.vault, 'config.json'))) console.log('vault not set up yet: run "ingest" (dry run) to see what would move.');
+      warnPending();
+      break;
+    }
+    case 'instructions': {
+      if (!pos[0]) { console.log(`instructions: ${loadState(E).instructions || 'shared'}`); break; }
+      const w = setInstructionMode(E, pos[0]);
+      console.log(`instructions: ${pos[0]}`);
+      for (const x of w) console.log(`  warning: ${x}`);
+      break;
+    }
+    case 'doctor': {
+      const tag = { ok: 'ok  ', warn: 'WARN', info: '    ' };
+      const res = doctor(E);
+      for (const r of res) console.log(`${tag[r.level]} ${r.text}`);
+      const n = res.filter((r) => r.level === 'warn').length;
+      console.log(n ? `\n${n} warning(s).` : '\nNo problems found.');
+      break;
+    }
+    case 'measure': {
+      const m = measure(E);
+      const tok = (c) => Math.round(c / 4).toLocaleString('en-US');
+      const pct = `${(m.saved * 100).toFixed(1)}%`;
+      if (opt.markdown) {
+        console.log('| | Items | Characters | ~Tokens |\n|---|---:|---:|---:|');
+        console.log(`| Everything installed | ${m.all.items} | ${m.all.chars.toLocaleString('en-US')} | ${tok(m.all.chars)} |`);
+        console.log(`| Visible now${m.phase ? ` (phase \`${m.phase}\`)` : ''} | ${m.now.items} | ${m.now.chars.toLocaleString('en-US')} | ${tok(m.now.chars)} |`);
+        console.log(`| **Saved** | | | **${pct}** |`);
+      } else {
+        console.log(`everything installed: ${m.all.items} items, ${m.all.chars.toLocaleString('en-US')} chars (~${tok(m.all.chars)} tokens)`);
+        console.log(`visible now${m.phase ? ` (phase ${m.phase})` : ''}: ${m.now.items} items, ${m.now.chars.toLocaleString('en-US')} chars (~${tok(m.now.chars)} tokens)`);
+        console.log(`saved: ${pct} of the skill/agent description context (tokens ≈ chars / 4)`);
+      }
       break;
     }
     case undefined: case 'help': case '-h': case '--help':
@@ -165,12 +211,14 @@ function main() {
   }
 }
 
-function printActivation(r, name) {
+function printActivation(r, name, E) {
   console.log(`phase "${name}" active: ${r.linked.length} links, Claude plugins: ${r.plugins.join(', ') || '-'}`);
   if (r.missing.length) console.log(`  not in index: ${r.missing.join(', ')}`);
   if (r.ambiguous.length) console.log(`  ambiguous (picked vault > global > plugin): ${r.ambiguous.join('; ')}`);
   if (r.skippedExisting.length) console.log(`  left untouched (project already has these): ${r.skippedExisting.join(', ')}`);
   for (const w of r.warnings) console.log(`  warning: ${w}`);
+  const pend = pendingGlobalWarning(E);
+  if (pend) console.log(`  warning: ${pend}`);
   console.log('Start a new agent session (Claude Code: /reload-plugins) to load the new set.');
 }
 
